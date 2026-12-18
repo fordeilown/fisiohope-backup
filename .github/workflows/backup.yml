@@ -1,0 +1,54 @@
+name: Backup semanal do banco
+
+on:
+  schedule:
+    - cron: '17 6 * * 0'   # todo domingo às 03:17 (horário de Brasília)
+  workflow_dispatch:        # botão "Run workflow" para rodar na hora
+
+permissions:
+  contents: write
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Copiar o banco (estrutura, dados e logins)
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$SUPABASE_DB_URL" || { echo "Falta o segredo SUPABASE_DB_URL"; exit 1; }
+          mkdir -p tmp
+          supabase db dump --db-url "$SUPABASE_DB_URL" -f tmp/roles.sql --role-only
+          supabase db dump --db-url "$SUPABASE_DB_URL" -f tmp/schema.sql
+          supabase db dump --db-url "$SUPABASE_DB_URL" -f tmp/data.sql --use-copy --data-only
+          test -s tmp/schema.sql && test -s tmp/data.sql
+
+      - name: Trancar com a senha do backup
+        env:
+          BACKUP_SENHA: ${{ secrets.BACKUP_SENHA }}
+        run: |
+          set -euo pipefail
+          test -n "$BACKUP_SENHA" || { echo "Falta o segredo BACKUP_SENHA"; exit 1; }
+          DATA=$(TZ=America/Sao_Paulo date +%Y-%m-%d)
+          mkdir -p backups
+          tar -czf - -C tmp roles.sql schema.sql data.sql \
+            | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+                  --symmetric --cipher-algo AES256 \
+                  -o "backups/fisiohope-$DATA.tar.gz.gpg" 3<<<"$BACKUP_SENHA"
+          rm -rf tmp
+
+      - name: Guardar no repositório
+        run: |
+          git config user.name "backup-automatico"
+          git config user.email "backup-automatico@users.noreply.github.com"
+          git add backups
+          git commit -m "Backup $(TZ=America/Sao_Paulo date +%d/%m/%Y)" || echo "Nada novo para guardar"
+          git push
